@@ -1,0 +1,8 @@
+node_modules/
+*.log
+*.tgz
+.DS_Store
+.zcode/
+tmp/
+# runtime state if a host ever points stateDir at the plugin folder
+magpie-dumate/
