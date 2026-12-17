@@ -75,6 +75,9 @@ const ALLOW = [
   // 测试里故意用的假路径
   "C:/tmp/x.txt",
   "Z:/definitely/not/exist",
+  "C:/Users/x",
+  "/home/x/",
+  "/Users/x/",
 ]
 
 // 本文件自己枚举候选路径时必然写上这些目录，是扫描器的自指，不是泄漏

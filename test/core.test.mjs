@@ -234,6 +234,76 @@ test("image models are enabled by default and can be disabled", async () => {
   assert.ok(!cfg2.provider.dumate.models["dumate-image2.2"], "image model disabled via option");
 });
 
+// ---- gateway token retry -------------------------------------------------
+const CHAT_URL = "https://dumate-svc.baidu.com/gateway/apis/v1/chat/completions";
+const chatBody = JSON.stringify({ model: "kimi-k3", messages: [{ role: "user", content: "hi" }] });
+
+function stubGateway({ cookieValue, chatStatus, tokens = ["tok-1", "tok-2"] }) {
+  const auth = {
+    type: "oauth",
+    source: "browser",
+    accountId: "acct-" + cookieValue,
+    uid: "acct-" + cookieValue,
+    name: "T",
+    cookies: [{ name: "bce-sessionid", value: cookieValue, domain: ".baidu.com" }],
+  };
+  const calls = { token: 0, chat: [], };
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = String(input);
+    if (url.includes("/api/dumate/app/token/get")) {
+      calls.token++;
+      const token = tokens[Math.min(calls.token, tokens.length) - 1];
+      return new Response(
+        JSON.stringify({ code: 0, result: { token, expired_at: new Date(Date.now() + 3600_000).toISOString() } }),
+        { status: 200 },
+      );
+    }
+    const authz = new Headers(init.headers).get("authorization");
+    calls.chat.push(authz);
+    if (chatStatus(authz, calls.chat.length) === 401) return new Response("unauthorized", { status: 401 });
+    return new Response(JSON.stringify({ choices: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+  return { auth, calls, restore: () => { globalThis.fetch = realFetch; } };
+}
+
+test("chat retries once with a fresh gateway token after a 401", async () => {
+  const plugin = await DuMatePlugin({}, {});
+  const stub = stubGateway({ cookieValue: "retry-once-AAA", chatStatus: (authz) => (authz === "Bearer tok-1" ? 401 : 200) });
+  try {
+    const loader = await plugin.auth.loader(async () => stub.auth);
+    const res = await loader.fetch(CHAT_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: chatBody,
+    });
+    assert.equal(res.status, 200);
+    assert.equal(stub.calls.token, 2);
+    assert.deepEqual(stub.calls.chat, ["Bearer tok-1", "Bearer tok-2"]);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("chat reports sign-in expired only after the retry also fails", async () => {
+  const plugin = await DuMatePlugin({}, {});
+  const stub = stubGateway({ cookieValue: "retry-fail-BBB", chatStatus: () => 401 });
+  try {
+    const loader = await plugin.auth.loader(async () => stub.auth);
+    const res = await loader.fetch(CHAT_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: chatBody,
+    });
+    assert.equal(res.status, 401);
+    assert.equal(res.headers.get("X-Magpie-Sign-In"), "expired");
+    assert.equal(stub.calls.token, 2);
+    assert.equal(stub.calls.chat.length, 2);
+  } finally {
+    stub.restore();
+  }
+});
+
 // ---- reasoning -----------------------------------------------------------
 test("normalizeReasoningBody maps v41 reasoning levels", () => {
   const low = JSON.parse(normalizeReasoningBody(JSON.stringify({ model: "deepseek-v41-flash", reasoning_effort: "low" })));

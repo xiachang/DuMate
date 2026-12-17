@@ -161,11 +161,8 @@ export const DuMatePlugin = async (input = {}, options = {}) => {
   // Store snapshots under magpie's own config dir (documented location), not
   // the caller's project directory.
   const stateDir = undefined;
-  // Image generation is opt-in: on the direct gateway the only registered model
-  // (dumate-image0.1) is forwarded to Qianfan, which rejects the gateway token
-  // with 401 invalid_model, so it only works on accounts/endpoints that have
-  // Qingfan image entitlement. Enable with plugin option enableImage or env
-  // DUMATE_ENABLE_IMAGE=1 after verifying your account can generate.
+  // Image generation is enabled by default (see lib/images.mjs). Disable with
+  // plugin option enableImage:false or env DUMATE_ENABLE_IMAGE=0.
   const enableImage = options?.enableImage !== false && String(process.env.DUMATE_ENABLE_IMAGE || "").trim() !== "0";
 
   const cookiesFor = (auth) => seatCookies(auth, { stateDir });
@@ -399,37 +396,52 @@ export const DuMatePlugin = async (input = {}, options = {}) => {
             // Chat: forward to the official chat completions endpoint.
             bodyText = normalizeReasoningBody(bodyText);
 
-            let cred;
-            try {
-              cred = await fetchGatewayToken(cookieHeader);
-            } catch (e) {
-              const expired = e?.signIn === "expired";
-              return jsonResponse(
-                expired ? 401 : 502,
-                { error: { message: e?.message ?? String(e), type: expired ? "authentication_error" : "api_error" } },
-                { "X-Magpie-Sign-In": expired ? "expired" : "kept" },
-              );
+            const forward = (token) => {
+              const headers = new Headers(init?.headers ?? req?.headers);
+              headers.set("Authorization", `Bearer ${token}`);
+              headers.set("Content-Type", "application/json");
+              headers.delete("x-api-key");
+              headers.delete("content-length");
+              return fetch(url.href, {
+                ...init,
+                method: init?.method ?? req?.method ?? "POST",
+                headers,
+                body: bodyText,
+                redirect: "manual",
+              });
+            };
+            const getCred = async () => {
+              try {
+                return { token: (await fetchGatewayToken(cookieHeader)).token };
+              } catch (e) {
+                const expired = e?.signIn === "expired";
+                return {
+                  error: jsonResponse(
+                    expired ? 401 : 502,
+                    { error: { message: e?.message ?? String(e), type: expired ? "authentication_error" : "api_error" } },
+                    { "X-Magpie-Sign-In": expired ? "expired" : "kept" },
+                  ),
+                };
+              }
+            };
+            const rejected = (res) => res.status === 401 || (res.status >= 300 && res.status < 400);
+
+            let cred = await getCred();
+            if (cred.error) return cred.error;
+            let res = await forward(cred.token);
+            if (rejected(res)) {
+              // A cached gateway token can be invalidated server-side (e.g. another
+              // account signs in). Drop it and retry once with a fresh token.
+              clearGatewayToken(cookieHeader);
+              cred = await getCred();
+              if (cred.error) return cred.error;
+              res = await forward(cred.token);
             }
-
-            const headers = new Headers(init?.headers ?? req?.headers);
-            headers.set("Authorization", `Bearer ${cred.token}`);
-            headers.set("Content-Type", "application/json");
-            headers.delete("x-api-key");
-            headers.delete("content-length");
-
-            const res = await fetch(url.href, {
-              ...init,
-              method: init?.method ?? req?.method ?? "POST",
-              headers,
-              body: bodyText,
-              redirect: "manual",
-            });
-
-            if ((res.status >= 300 && res.status < 400) || res.status === 401) {
+            if (rejected(res)) {
               clearGatewayToken(cookieHeader);
               return jsonResponse(
                 401,
-                { error: { message: "DuMate gateway token 已失效并清除缓存，请重试或重新登录", type: "authentication_error" } },
+                { error: { message: "DuMate 登录态已失效，请重新登录", type: "authentication_error" } },
                 { "X-Magpie-Sign-In": "expired" },
               );
             }
